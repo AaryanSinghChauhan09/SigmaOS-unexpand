@@ -1,470 +1,322 @@
-//! SigmaOS-unexpand — SigmaOS SigmaOS-unexpand component
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! unexpand — convert blanks to tabs (GNU unexpand-compatible).
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Faithful port of GNU coreutils `unexpand.c` + `expand-common.c`:
+//! pending-blank buffering, tab-stop lists with `/` extend and `+`
+//! increment suffixes, `-a`/`--first-only` modes, backspace tracking.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
-}
-
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
+/// Tab-stop specification shared by expand/unexpand (expand-common.c).
 #[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+pub struct TabStops {
+    tab_size: u64,
+    tab_list: Vec<u64>,
+    extend_size: u64,
+    increment_size: u64,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Errors from tab-stop parsing/validation.
+#[derive(Debug, thiserror::Error)]
+pub enum TabError {
+    /// A '/' or '+' specifier appeared after digits started.
+    #[error("'/' specifier not at start of number: \u{2018}{0}\u{2019}")]
+    SlashNotAtStart(String),
+    /// '+' specifier appeared after digits started.
+    #[error("'+' specifier not at start of number: \u{2018}{0}\u{2019}")]
+    PlusNotAtStart(String),
+    /// Invalid character in the tab-stop list.
+    #[error("tab size contains invalid character(s): \u{2018}{0}\u{2019}")]
+    InvalidChars(String),
+    /// Numeric overflow in a tab stop.
+    #[error("tab stop is too large \u{2018}{0}\u{2019}")]
+    TooLarge(String),
+    /// '/' used more than once.
+    #[error("'/' specifier only allowed with the last value")]
+    ExtendTwice,
+    /// '+' used more than once.
+    #[error("'+' specifier only allowed with the last value")]
+    IncrementTwice,
+    /// A tab stop of zero.
+    #[error("tab size cannot be 0")]
+    Zero,
+    /// Stops must strictly increase.
+    #[error("tab sizes must be ascending")]
+    NotAscending,
+    /// '/' and '+' are mutually exclusive.
+    #[error("'/' specifier is mutually exclusive with '+'")]
+    MutuallyExclusive,
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
+impl TabStops {
+    /// Empty spec; finalize() applies the default of 8.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+    /// Add an explicit tab stop (column number, first column is 0).
+    pub fn add_stop(&mut self, tabval: u64) {
+        self.tab_list.push(tabval);
     }
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
+    /// Parse a `-t` argument: comma/blank separated stops, with `/N`
+    /// (extend) and `+N` (increment) suffix entries.
+    pub fn parse(&mut self, stops: &str) -> Result<(), TabError> {
+        let b = stops.as_bytes();
+        let mut i = 0;
+        let mut have_tabval = false;
+        let mut tabval: u64 = 0;
+        let mut extend_tabval = false;
+        let mut increment_tabval = false;
+        let mut num_start = 0usize;
+        let ok = true;
 
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
+        while i < b.len() {
+            let ch = b[i];
+            if ch == b',' || ch == b' ' || ch == b'\t' {
+                if have_tabval {
+                    if extend_tabval {
+                        self.set_extend(tabval)?;
+                    } else if increment_tabval {
+                        self.set_increment(tabval)?;
+                    } else {
+                        self.add_stop(tabval);
                     }
-                    visit(dep, deps, state, order)?;
+                    have_tabval = false;
                 }
+            } else if ch == b'/' {
+                if have_tabval {
+                    return Err(TabError::SlashNotAtStart(stops[i..].to_string()));
+                }
+                extend_tabval = true;
+                increment_tabval = false;
+            } else if ch == b'+' {
+                if have_tabval {
+                    return Err(TabError::PlusNotAtStart(stops[i..].to_string()));
+                }
+                increment_tabval = true;
+                extend_tabval = false;
+            } else if ch.is_ascii_digit() {
+                if !have_tabval {
+                    tabval = 0;
+                    have_tabval = true;
+                    num_start = i;
+                }
+                let d = (ch - b'0') as u64;
+                match tabval.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                    Some(v) => tabval = v,
+                    None => {
+                        let len = stops[num_start..]
+                            .bytes()
+                            .take_while(|c| c.is_ascii_digit())
+                            .count();
+                        return Err(TabError::TooLarge(
+                            stops[num_start..num_start + len].to_string(),
+                        ));
+                    }
+                }
+            } else {
+                return Err(TabError::InvalidChars(stops[i..].to_string()));
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            i += 1;
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
+        let _ = ok;
+        if have_tabval {
+            if extend_tabval {
+                self.set_extend(tabval)?;
+            } else if increment_tabval {
+                self.set_increment(tabval)?;
+            } else {
+                self.add_stop(tabval);
+            }
         }
-        Ok(order)
+        Ok(())
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
+    fn set_extend(&mut self, tabval: u64) -> Result<(), TabError> {
+        if self.extend_size != 0 {
+            return Err(TabError::ExtendTwice);
+        }
+        self.extend_size = tabval;
+        Ok(())
+    }
+
+    fn set_increment(&mut self, tabval: u64) -> Result<(), TabError> {
+        if self.increment_size != 0 {
+            return Err(TabError::IncrementTwice);
+        }
+        self.increment_size = tabval;
+        Ok(())
+    }
+
+    /// Validate stops and resolve the effective mode (finalize_tab_stops).
+    pub fn finalize(&mut self) -> Result<(), TabError> {
+        let mut prev = 0u64;
+        for &t in &self.tab_list {
+            if t == 0 {
+                return Err(TabError::Zero);
+            }
+            if t <= prev {
+                return Err(TabError::NotAscending);
+            }
+            prev = t;
+        }
+        if self.increment_size != 0 && self.extend_size != 0 {
+            return Err(TabError::MutuallyExclusive);
+        }
+        if self.tab_list.is_empty() {
+            self.tab_size = if self.extend_size != 0 {
+                self.extend_size
+            } else if self.increment_size != 0 {
+                self.increment_size
+            } else {
+                8
+            };
+        } else if self.tab_list.len() == 1 && self.extend_size == 0 && self.increment_size == 0 {
+            self.tab_size = self.tab_list[0];
+        } else {
+            self.tab_size = 0;
+        }
+        Ok(())
+    }
+
+    /// Next tab column after `column` (0-based count of chars so far).
+    /// Returns (column, last_tab). Mirrors get_next_tab_column.
+    pub fn next_column(&self, column: u64, tab_index: &mut usize) -> (u64, bool) {
+        if self.tab_size != 0 {
+            return (
+                column.wrapping_add(self.tab_size - column % self.tab_size),
+                false,
+            );
+        }
+        while *tab_index < self.tab_list.len() {
+            let tab = self.tab_list[*tab_index];
+            if column < tab {
+                return (tab, false);
+            }
+            *tab_index += 1;
+        }
+        if self.extend_size != 0 {
+            return (
+                column.wrapping_add(self.extend_size - column % self.extend_size),
+                false,
+            );
+        }
+        if self.increment_size != 0 {
+            let end_tab = self.tab_list[self.tab_list.len() - 1];
+            return (
+                column.wrapping_add(
+                    self.increment_size
+                        .wrapping_sub(column.wrapping_sub(end_tab) % self.increment_size),
+                ),
+                false,
+            );
+        }
+        (0, true)
+    }
+}
+
+/// Unexpand blanks to tabs. `convert_entire_line` = -a (all blanks);
+/// otherwise only leading blank runs are converted.
+pub fn unexpand(
+    data: &[u8],
+    stops: &TabStops,
+    convert_entire_line: bool,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    let mut i = 0usize;
+    let mut done = false;
+    while !done {
+        // per-line state (fresh for each input line, like fmt.c/unexpand.c)
+        let mut convert = true;
+        let mut column: u64 = 0;
+        let mut tab_index: usize = 0;
+        let mut one_blank_before_tab_stop = false;
+        let mut prev_blank = true;
+        let mut pending: Vec<u8> = Vec::new();
+
+        loop {
+            // c = -1 models EOF, exactly like getc() returning EOF
+            let c: i32 = if i < data.len() {
+                let c = data[i] as i32;
+                i += 1;
+                c
+            } else {
+                -1
+            };
+            let mut ch = c;
+            let mut skip_put = false;
+            if convert {
+                let blank = c == b' ' as i32 || c == b'\t' as i32;
+                if blank {
+                    let (next_tab_column, last_tab) = stops.next_column(column, &mut tab_index);
+                    if last_tab {
+                        convert = false;
+                    }
+                    if convert {
+                        if next_tab_column < column {
+                            return Err("input line is too long".into());
+                        }
+                        if c == b'\t' as i32 {
+                            column = next_tab_column;
+                            if !pending.is_empty() {
+                                pending[0] = b'\t';
+                            }
+                            pending.truncate(if one_blank_before_tab_stop { 1 } else { 0 });
+                        } else {
+                            column = column.wrapping_add(1);
+                            if !(prev_blank && column == next_tab_column) {
+                                if column == next_tab_column {
+                                    one_blank_before_tab_stop = true;
+                                }
+                                pending.push(b' ');
+                                skip_put = true;
+                            } else {
+                                if pending.is_empty() {
+                                    pending.push(b'\t');
+                                } else {
+                                    pending[0] = b'\t';
+                                }
+                                ch = b'\t' as i32;
+                                pending.truncate(if one_blank_before_tab_stop { 1 } else { 0 });
+                            }
                         }
                     }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                } else if c == 0x08 {
+                    column = column.saturating_sub(1);
+                    tab_index = tab_index.saturating_sub(1);
+                } else {
+                    column = column.wrapping_add(1);
+                    if column == 0 {
+                        return Err("input line is too long".into());
                     }
                 }
+
+                if !skip_put {
+                    if pending.len() > 1 && one_blank_before_tab_stop {
+                        pending[0] = b'\t';
+                    }
+                    out.extend_from_slice(&pending);
+                    pending.clear();
+                    one_blank_before_tab_stop = false;
+                }
+
+                prev_blank = blank;
+                convert &= convert_entire_line || blank;
             }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: false,
+            if c < 0 {
+                done = true;
+                break;
             }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: true,
+            if !skip_put {
+                out.push(ch as u8);
+            }
+            if ch == b'\n' as i32 {
+                break;
             }
         }
     }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::new("consumer", &log),
-        )
-        .unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log))
-            .unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log))
-            .unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log))
-            .unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::failing("consumer", &log),
-        )
-        .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+    Ok(out)
 }

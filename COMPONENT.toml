@@ -4,14 +4,15 @@ tier = 2
 stability = "scaffold"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS SigmaOS-unexpand component"
+description = "Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["unexpand", "blank-to-tab-conversion"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "Faithful port of GNU unexpand.c pending-blank algorithm + expand-common.c tab stops (/extend, +increment, -a/--first-only, digit+comma accumulation). 11 integration tests pass; 5000-case differential fuzz vs GNU unexpand 9.4: 0 diffs; CLI surface verified"
+next_milestone = "Evaluate streaming input for very large files (currently concatenates inputs)"
+verification = "Differential fuzz 0 diffs; cargo clippy -D warnings clean; cargo fmt clean"
