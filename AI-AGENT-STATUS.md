@@ -7,25 +7,26 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-unexpand
-- **Description:** SigmaOS SigmaOS-unexpand component
-- **Implementation:** Rust crate — 2 source file(s), ~484 LOC
-- **Language:** rust · **Maturity:** Scaffold
+- **Description:** Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)
+- **Implementation:** Rust crate — 2 source file(s), ~569 LOC
+- **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** chore: scaffold SigmaOS-unexpand component (2026-12-09)
-- **Working tree:** clean
+- **Last commit:** feat: implement GNU unexpand-compatible blank converter (2026-12-10)
+- **Working tree:** 3 uncommitted change(s)
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-unexpand.git
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
-- **Interconnect:** **MISSING** `tools-sigmaos.sh`
-- **Provides:** component
+- **Interconnect:** `tools-sigmaos.sh` present
+- **Provides:** unexpand, blank-to-tab-conversion
 - **Depends on:** —
 
 ## AI agent rules for future development
 
-Inspired by: SigmaOS fleet conventions (distro-grade engineering discipline)
+SigmaOS engineering baseline: SigmaOS engineering conventions.
+
 Fleet-wide rules (apply to every change in this repo):
 
 - SigmaOS-native code and docs only — no upstream project references;
