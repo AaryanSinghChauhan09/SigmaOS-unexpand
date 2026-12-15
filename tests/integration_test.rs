@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 fn unexpand(args: &[&str], input: &[u8]) -> (Vec<u8>, String, i32) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_unexpand"))
@@ -92,7 +93,7 @@ fn missing_file_error() {
 fn version_flag() {
     let (o, _, rc) = unexpand(&["--version"], b"");
     assert_eq!(rc, 0);
-    assert!(o.starts_with(b"unexpand from SigmaOS"));
+    assert!(o.starts_with(b"unexpand (GNU coreutils) 9.4"));
 }
 
 #[test]
@@ -158,4 +159,179 @@ fn file_error_quotes_names() {
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("'no such file': No such file or directory"));
+}
+
+// ---------------------------------------------------------------------------
+// Binary-level differential tests vs GNU unexpand
+// ---------------------------------------------------------------------------
+
+fn unexpand_shim_dir(gnu: bool) -> std::path::PathBuf {
+    static OURS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static GNU: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let slot = if gnu { &GNU } else { &OURS };
+    slot.get_or_init(|| {
+        let tag = if gnu { "gnu" } else { "sigmaos" };
+        let dir = std::env::temp_dir().join(format!(
+            "sigmaos-unexpand-{tag}-shim-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("unexpand");
+        let _ = std::fs::remove_file(&link);
+        let target = if gnu {
+            "/usr/bin/unexpand"
+        } else {
+            env!("CARGO_BIN_EXE_unexpand")
+        };
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        dir
+    })
+    .clone()
+}
+
+fn run_unexpand(
+    shim: &std::path::Path,
+    args: &[&str],
+    input: &[u8],
+) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    let mut child = Command::new("unexpand")
+        .args(args)
+        .current_dir("/tmp")
+        .env("PATH", format!("{}:/usr/bin:/bin", shim.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), out.stdout, out.stderr)
+}
+
+#[test]
+fn binary_matches_gnu_matrix() {
+    let inputs: &[&[u8]] = &[
+        b"",
+        b"        x\n",
+        b"                y\n",
+        b"a       b\n",
+        b"  x       y\n",
+        b"\t\t\tx\n",
+        b"a\tb\n",
+        b" \t \t x\n",
+        b"no newline      ",
+        b"a\x08b       c\n",
+        b"x",
+        &[b' '; 50],
+        b"        ",
+        b" \t",
+        b"word       word\n",
+        b"\t \t mixed \t blanks\n",
+    ];
+    let cases: &[&[&str]] = &[
+        &[],
+        &["-a"],
+        &["--all"],
+        &["-t", "4"],
+        &["-t4"],
+        &["-4"],
+        &["-12"],
+        &["-4", "-8"],
+        &["-4", ",", "-8"],
+        &["-t", "1,5,9"],
+        &["-t", "4,/8"],
+        &["-t", "4,+3"],
+        &["-t", "/8"],
+        &["-t", "+4"],
+        &["-t", "0"],
+        &["-t", "3,3"],
+        &["-t", "5,2"],
+        &["-t", "x"],
+        &["-t", "12x"],
+        &["-t", "99999999999999999999"],
+        &["-t", "1,,2"],
+        &["--first-only"],
+        &["--first-only", "-a", "-t4"],
+        &["-a", "--first-only"],
+        &["-t4", "--first-only"],
+        &["--tabs=4"],
+        &["--tabs", "4,8"],
+        &["--t", "5"],
+        &["--f"],
+        &["--a"],
+        &["--help"],
+        &["--version"],
+        &["--bogus"],
+        &["-x"],
+        &["-t"],
+        &["--tabs"],
+        &["-t-5"],
+        &["-t", "+"],
+        &["-t", "/"],
+        &["-w"],
+        &["-a4"],
+        &["-4a"],
+        &["-t4", "-t8"],
+        &["-a", "-t", "2,6,/3"],
+        &["-t", "2,6,+3"],
+        &["-"],
+        &["--", "-"],
+        &["-t4", "-"],
+    ];
+    for args in cases {
+        for inp in inputs {
+            let gnu = run_unexpand(&unexpand_shim_dir(true), args, inp);
+            let ours = run_unexpand(&unexpand_shim_dir(false), args, inp);
+            assert_eq!(
+                ours,
+                gnu,
+                "unexpand {args:?} on {:?} differs\ngnu: {:?}\nours: {:?}",
+                String::from_utf8_lossy(&inp[..inp.len().min(40)]),
+                gnu,
+                ours
+            );
+        }
+    }
+
+    // file operands: continuous stream across boundaries
+    let base = std::env::temp_dir().join(format!("sigmaos-unexpand-test-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a"), b"x       y").unwrap();
+    std::fs::write(base.join("b"), b"        z\n").unwrap();
+    for args in [
+        &["a", "b"][..],
+        &["-t4", "a", "b"][..],
+        &["a", "-t4", "b"][..],
+        &["nofile", "a"][..],
+        &["a", "nofile", "b"][..],
+        &["-", "a"][..],
+        &["a", "-", "b"][..],
+        &["--", "-t4"][..],
+        &["-a", "a", "b"][..],
+    ] {
+        let gnu = run_unexpand_cwd(&unexpand_shim_dir(true), args, &base, b"STDIN       IN\n");
+        let ours = run_unexpand_cwd(&unexpand_shim_dir(false), args, &base, b"STDIN       IN\n");
+        assert_eq!(ours, gnu, "file-operand case {args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn run_unexpand_cwd(
+    shim: &std::path::Path,
+    args: &[&str],
+    cwd: &std::path::Path,
+    input: &[u8],
+) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    let mut child = Command::new("unexpand")
+        .args(args)
+        .current_dir(cwd)
+        .env("PATH", format!("{}:/usr/bin:/bin", shim.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), out.stdout, out.stderr)
 }
