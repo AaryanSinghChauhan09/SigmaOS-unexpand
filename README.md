@@ -1,12 +1,35 @@
-# SigmaOS-unexpand
+# unexpand
 
-SigmaOS SigmaOS-unexpand component
+Convert blanks in each FILE to tabs, writing to standard output
+(unexpand(1)-compatible).
 
-- **Category:** System Services
+- **Category:** system
 - **Engine:** unexpand
 - **Tier:** 2
 - **Language:** Rust
-- **Provides:** component
+- **Provides:** unexpand, blank-to-tab-conversion
+
+## Usage
+
+```sh
+unexpand [OPTION]... [FILE]...
+```
+
+Options:
+
+- `-a, --all` — convert all blanks, instead of just initial blanks
+- `--first-only` — convert only leading sequences of blanks (overrides -a)
+- `-t, --tabs=N` — have tabs N characters apart instead of 8 (enables -a)
+- `-t, --tabs=LIST` — comma separated list of tab positions; the last
+  position may be prefixed with `/` (tab size after the last stop) or
+  `+` (increment aligned to the last stop)
+- `--help`, `--version`
+
+Bare digit/comma arguments (e.g. `-4,8`) also specify tab stops
+without enabling `-a`. With no FILE, or when FILE is `-`, read
+standard input. Options may appear after operands. Output and
+diagnostics are byte-identical to the reference implementation where
+applicable.
 
 Part of the [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS)
 multi-repository component ecosystem.
@@ -16,6 +39,8 @@ multi-repository component ecosystem.
 ```sh
 cargo build
 cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
 ```
 
 ## Contract

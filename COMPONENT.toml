@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-unexpand"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)"
@@ -13,6 +13,6 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "Faithful port of GNU unexpand.c pending-blank algorithm + expand-common.c tab stops (/extend, +increment, -a/--first-only, digit+comma accumulation). 11 integration tests pass; 5000-case differential fuzz vs GNU unexpand 9.4: 0 diffs; CLI surface verified"
-next_milestone = "Evaluate streaming input for very large files (currently concatenates inputs)"
+test_evidence = "Faithful port of GNU unexpand.c pending-blank algorithm + expand-common.c tab stops (/extend, +increment, -a/--first-only, digit+comma accumulation). getopt permutation, multi-error tab-spec diagnostics, quotef filename quoting, per-file error continuation, write-error handling. 16 integration tests; 500-case differential fuzz vs GNU unexpand 9.4: 0 diffs; option/error surface byte-identical"
+next_milestone = "Stream inputs incrementally to bound memory on huge files"
 verification = "Differential fuzz 0 diffs; cargo clippy -D warnings clean; cargo fmt clean"

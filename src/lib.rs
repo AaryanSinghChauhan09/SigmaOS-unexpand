@@ -17,21 +17,22 @@ pub struct TabStops {
     increment_size: u64,
 }
 
-/// Errors from tab-stop parsing/validation.
+/// Errors from tab-stop parsing/validation. Payloads are raw bytes so
+/// non-UTF-8 arguments round-trip like the reference's byte strings.
 #[derive(Debug, thiserror::Error)]
 pub enum TabError {
     /// A '/' or '+' specifier appeared after digits started.
-    #[error("'/' specifier not at start of number: \u{2018}{0}\u{2019}")]
-    SlashNotAtStart(String),
+    #[error("'/' specifier not at start of number: ‘{}’", String::from_utf8_lossy(.0))]
+    SlashNotAtStart(Vec<u8>),
     /// '+' specifier appeared after digits started.
-    #[error("'+' specifier not at start of number: \u{2018}{0}\u{2019}")]
-    PlusNotAtStart(String),
+    #[error("'+' specifier not at start of number: ‘{}’", String::from_utf8_lossy(.0))]
+    PlusNotAtStart(Vec<u8>),
     /// Invalid character in the tab-stop list.
-    #[error("tab size contains invalid character(s): \u{2018}{0}\u{2019}")]
-    InvalidChars(String),
+    #[error("tab size contains invalid character(s): ‘{}’", String::from_utf8_lossy(.0))]
+    InvalidChars(Vec<u8>),
     /// Numeric overflow in a tab stop.
-    #[error("tab stop is too large \u{2018}{0}\u{2019}")]
-    TooLarge(String),
+    #[error("tab stop is too large ‘{}’", String::from_utf8_lossy(.0))]
+    TooLarge(Vec<u8>),
     /// '/' used more than once.
     #[error("'/' specifier only allowed with the last value")]
     ExtendTwice,
@@ -62,38 +63,51 @@ impl TabStops {
 
     /// Parse a `-t` argument: comma/blank separated stops, with `/N`
     /// (extend) and `+N` (increment) suffix entries.
-    pub fn parse(&mut self, stops: &str) -> Result<(), TabError> {
-        let b = stops.as_bytes();
-        let mut i = 0;
+    ///
+    /// Mirrors `parse_tab_stops()`: collects every diagnostic (some
+    /// errors do not abort the scan immediately) and returns them all;
+    /// an empty vec means the spec parsed cleanly.
+    pub fn parse(&mut self, stops: &[u8]) -> Vec<TabError> {
+        let b = stops;
+        let mut errors = Vec::new();
+        let mut i = 0usize;
         let mut have_tabval = false;
         let mut tabval: u64 = 0;
         let mut extend_tabval = false;
         let mut increment_tabval = false;
         let mut num_start = 0usize;
-        let ok = true;
+        let mut ok = true;
 
         while i < b.len() {
             let ch = b[i];
             if ch == b',' || ch == b' ' || ch == b'\t' {
                 if have_tabval {
-                    if extend_tabval {
-                        self.set_extend(tabval)?;
+                    let r = if extend_tabval {
+                        self.set_extend(tabval)
                     } else if increment_tabval {
-                        self.set_increment(tabval)?;
+                        self.set_increment(tabval)
                     } else {
                         self.add_stop(tabval);
+                        Ok(())
+                    };
+                    if let Err(e) = r {
+                        errors.push(e);
+                        ok = false;
+                        break;
                     }
                     have_tabval = false;
                 }
             } else if ch == b'/' {
                 if have_tabval {
-                    return Err(TabError::SlashNotAtStart(stops[i..].to_string()));
+                    errors.push(TabError::SlashNotAtStart(b[i..].to_vec()));
+                    ok = false;
                 }
                 extend_tabval = true;
                 increment_tabval = false;
             } else if ch == b'+' {
                 if have_tabval {
-                    return Err(TabError::PlusNotAtStart(stops[i..].to_string()));
+                    errors.push(TabError::PlusNotAtStart(b[i..].to_vec()));
+                    ok = false;
                 }
                 increment_tabval = true;
                 extend_tabval = false;
@@ -107,31 +121,38 @@ impl TabStops {
                 match tabval.checked_mul(10).and_then(|v| v.checked_add(d)) {
                     Some(v) => tabval = v,
                     None => {
-                        let len = stops[num_start..]
-                            .bytes()
+                        let len = b[num_start..]
+                            .iter()
                             .take_while(|c| c.is_ascii_digit())
                             .count();
-                        return Err(TabError::TooLarge(
-                            stops[num_start..num_start + len].to_string(),
-                        ));
+                        errors.push(TabError::TooLarge(b[num_start..num_start + len].to_vec()));
+                        ok = false;
+                        // Skip the rest of this digit run, like the
+                        // reference's `stops = num_start + len - 1`.
+                        i = num_start + len - 1;
                     }
                 }
             } else {
-                return Err(TabError::InvalidChars(stops[i..].to_string()));
+                errors.push(TabError::InvalidChars(b[i..].to_vec()));
+                ok = false;
+                break;
             }
             i += 1;
         }
-        let _ = ok;
-        if have_tabval {
-            if extend_tabval {
-                self.set_extend(tabval)?;
+        if ok && have_tabval {
+            let r = if extend_tabval {
+                self.set_extend(tabval)
             } else if increment_tabval {
-                self.set_increment(tabval)?;
+                self.set_increment(tabval)
             } else {
                 self.add_stop(tabval);
+                Ok(())
+            };
+            if let Err(e) = r {
+                errors.push(e);
             }
         }
-        Ok(())
+        errors
     }
 
     fn set_extend(&mut self, tabval: u64) -> Result<(), TabError> {
@@ -319,4 +340,96 @@ pub fn unexpand(
         }
     }
     Ok(out)
+}
+
+/// `quotef()` from the reference: shell-style quoting for file names.
+/// Bare when the name is shell-simple, `'...'` otherwise, `"..."` when a
+/// single quote is present but nothing that is special inside double
+/// quotes, and `$'...'` ANSI-C escapes for control/non-printable bytes.
+pub fn quotef(name: &[u8]) -> Vec<u8> {
+    fn shell_safe(b: u8, first: bool) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'-' | b'.' | b'/' | b',' | b'%' | b'@' | b'+' | b']' | b'}' | b'#'
+            )
+            || (b == b'~' && !first)
+    }
+
+    if name.is_empty() {
+        return b"''".to_vec();
+    }
+    let needs_quote = name
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| !shell_safe(b, i == 0));
+    if !needs_quote {
+        return name.to_vec();
+    }
+
+    // Double-quote style when a single quote is present but the string
+    // contains nothing special inside double quotes.
+    let has_sq = name.contains(&b'\'');
+    let dq_safe = !name
+        .iter()
+        .any(|&b| matches!(b, b'"' | b'$' | b'`' | b'\\') || !(0x20..=0x7e).contains(&b));
+    if has_sq && dq_safe {
+        let mut out = vec![b'"'];
+        out.extend_from_slice(name);
+        out.push(b'"');
+        return out;
+    }
+
+    // Single-quote style: printable runs inside '...', controls in $'...'.
+    // A leading control run is preceded by an empty '' segment.
+    let mut out = Vec::new();
+    if !(0x20..=0x7e).contains(&name[0]) {
+        out.extend_from_slice(b"''");
+    }
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = name[i];
+        if (0x20..=0x7e).contains(&b) {
+            // printable run (may be empty -> emits '')
+            let start = i;
+            while i < name.len() && (0x20..=0x7e).contains(&name[i]) {
+                i += 1;
+            }
+            out.push(b'\'');
+            let mut j = start;
+            while j < i {
+                if name[j] == b'\'' {
+                    out.extend_from_slice(b"'\\''");
+                } else {
+                    out.push(name[j]);
+                }
+                j += 1;
+            }
+            out.push(b'\'');
+        } else {
+            // ANSI-C $'...' escape run
+            let start = i;
+            while i < name.len() && !(0x20..=0x7e).contains(&name[i]) {
+                i += 1;
+            }
+            out.extend_from_slice(b"$'");
+            for &c in &name[start..i] {
+                match c {
+                    0x07 => out.extend_from_slice(b"\\a"),
+                    0x08 => out.extend_from_slice(b"\\b"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    0x0b => out.extend_from_slice(b"\\v"),
+                    0x0c => out.extend_from_slice(b"\\f"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'\'' => out.extend_from_slice(b"\\'"),
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    _ => out.extend_from_slice(format!("\\{:03o}", c).as_bytes()),
+                }
+            }
+            out.push(b'\'');
+        }
+    }
+    out
 }
