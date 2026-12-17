@@ -22,3 +22,7 @@ cargo fmt --check
 ## Component notes
 
 - Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-unexpand-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
