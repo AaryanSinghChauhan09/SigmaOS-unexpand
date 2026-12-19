@@ -1,6 +1,6 @@
 ---
 name: sigmaos-unexpand-maintenance
-description: Maintain SigmaOS-unexpand (system): Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)
+description: "Maintain SigmaOS-unexpand (system): Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)"
 ---
 
 # SigmaOS-unexpand Maintenance & Parity Skill
