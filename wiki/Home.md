@@ -4,7 +4,7 @@ Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)
 
 ## Overview
 
-`SigmaOS-unexpand` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-unexpand` — Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible). It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
