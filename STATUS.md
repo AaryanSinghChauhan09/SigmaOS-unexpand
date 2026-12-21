@@ -29,3 +29,16 @@
 
 See `AGENTS.md` — it is the authoritative rule set (build/test gates, no-unsafe, AAA tests,
 GPL-3.0-or-later, SigmaOS identity, no upstream references, fail-fast, secure defaults).
+
+<!-- sigmaos-whats-next:begin -->
+
+## What's next
+
+- **Declared maturity:** `Implemented`
+- **Next milestone:** Stream inputs incrementally to bound memory on huge files
+- **Test evidence:** Faithful port of GNU unexpand.c pending-blank algorithm + expand-common.c tab stops (/extend, +increment, -a/--first-only, digit+comma accumulation). getopt permutation, multi-error tab-spec diagnostics, quotef filename quoting, per-file error continuation, write-error handling. 16 integration tests; 500-case differential fuzz vs GNU unexpand 9.4: 0 diffs; option/error surface byte-identical
+- Declared next milestone: Stream inputs incrementally to bound memory on huge files
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+<!-- sigmaos-whats-next:end -->
