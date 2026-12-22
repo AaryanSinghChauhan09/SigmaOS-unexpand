@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  unexpand  blank-to-tab-conversion
+- Provides:  `unexpand`, `blank-to-tab-conversion`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
