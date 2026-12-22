@@ -7,7 +7,7 @@ Convert blanks in each FILE to tabs, writing to standard output
 - **Engine:** unexpand
 - **Tier:** 2
 - **Language:** Rust
-- **Provides:** unexpand, blank-to-tab-conversion
+- **Provides:** `unexpand`, `blank-to-tab-conversion`
 
 ## Usage
 
