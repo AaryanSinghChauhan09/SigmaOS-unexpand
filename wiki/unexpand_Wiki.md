@@ -6,7 +6,7 @@ Convert blanks to tabs with configurable tab stops (GNU unexpand-compatible)
 
 SigmaOS-unexpand is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `unexpand` `blank-to-tab-conversion`
+**Provides:** `unexpand`, `blank-to-tab-conversion`
 
 **Depends on:** (none)
 
