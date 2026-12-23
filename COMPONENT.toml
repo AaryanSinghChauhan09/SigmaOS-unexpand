@@ -8,7 +8,7 @@ description = "Convert blanks to tabs with configurable tab stops (GNU unexpand-
 upstream = []
 
 [contract]
-provides = ["unexpand", "blank-to-tab-conversion"]
+provides = ["blank-to-tab-conversion", "sigmaos-unexpand", "unexpand"]
 depends_on = []
 
 [maturity]
